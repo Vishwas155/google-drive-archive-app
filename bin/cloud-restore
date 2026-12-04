@@ -1,0 +1,84 @@
+#!/bin/bash
+# cloud-restore: download an item from the encrypted archive and verify it.
+# Downloads go to a hidden temp folder and are moved into place only after
+# verification, so a partial download is never mistaken for the real thing.
+# The archived copy is never touched.
+
+SELF="$(readlink -f "$0")"
+. "$(dirname "$SELF")/../lib/common.sh"
+
+usage() {
+  cat >&2 <<EOF
+Usage:
+  cloud-restore <name> [destination-folder]   (default destination: current folder)
+  cloud-restore --list                        List archived items
+EOF
+  exit 2
+}
+
+case "${1:-}" in
+  --list|-l) [ $# -eq 1 ] || usage; exec "$(dirname "$SELF")/cloud-archive" --list ;;
+  -h|--help|'') usage ;;
+esac
+[ $# -ge 1 ] && [ $# -le 2 ] || usage
+
+NAME="${1%/}"
+ca_validate_name "$NAME"
+DEST_DIR="${2:-${CLOUD_ARCHIVE_RESTORE_DIR:-.}}"
+[ -d "$DEST_DIR" ] || die "Destination folder does not exist: $DEST_DIR"
+DEST_DIR="$(cd "$DEST_DIR" && pwd -P)"
+TARGET="$DEST_DIR/$NAME"
+
+# --- 1. Never overwrite --------------------------------------------------
+if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+  die "$TARGET already exists. Move it aside or restore into another folder."
+fi
+
+ca_preflight
+
+# --- 2. Locate in archive -------------------------------------------------
+REMOTE="$CA_REMOTE:$NAME"
+info "Looking up $NAME in the archive"
+ca_remote_exists "$REMOTE" \
+  || die "'$NAME' is not in the archive. See: cloud-restore --list"
+IS_DIR=0; ca_remote_is_dir "$REMOTE" && IS_DIR=1
+
+BYTES="$(rclone size --json "$REMOTE" 2>/dev/null | json_num bytes)"
+[ -n "$BYTES" ] || die "Could not read the size of $NAME from the archive."
+AVAIL_KB="$(df -Pk "$DEST_DIR" | awk 'NR==2 {print $4}')"
+if [ $(( BYTES / 1024 + 10240 )) -gt "$AVAIL_KB" ]; then
+  die "Not enough local disk space: need $(human_bytes "$BYTES"), $(human_bytes $(( AVAIL_KB * 1024 ))) free."
+fi
+
+# --- 3. Download into a temp folder next to the destination ---------------
+# Same filesystem as the target, so the final move is an atomic rename.
+TMP="$(mktemp -d "$DEST_DIR/.cloud-restore.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+trap 'echo >&2; die "Interrupted. Nothing restored; the archived copy is untouched."' INT TERM
+
+info "Downloading and decrypting $NAME ($(human_bytes "$BYTES"))"
+if [ "$IS_DIR" -eq 1 ]; then
+  rclone copy "$REMOTE" "$TMP/$NAME" --links --create-empty-src-dirs $(ca_progress_flag) \
+    || die "Download failed. Nothing restored; the archived copy is untouched."
+else
+  rclone copyto "$REMOTE" "$TMP/$NAME" $(ca_progress_flag) \
+    || die "Download failed. Nothing restored; the archived copy is untouched."
+fi
+
+# --- 4. Verify ------------------------------------------------------------
+info "Verifying download against the archive"
+if [ "$IS_DIR" -eq 1 ]; then
+  rclone cryptcheck "$TMP/$NAME" "$REMOTE" --links \
+    || die "Verification FAILED. Nothing restored; the archived copy is untouched."
+else
+  printf '%s\n' "$NAME" > "$TMP/.files"
+  rclone cryptcheck "$TMP" "$CA_REMOTE:" --files-from-raw "$TMP/.files" --one-way \
+    || die "Verification FAILED. Nothing restored; the archived copy is untouched."
+fi
+
+# --- 5. Move into place (never overwrite) ---------------------------------
+[ -e "$TARGET" ] || [ -L "$TARGET" ] && die "$TARGET appeared during the download; not overwriting it."
+mv -n "$TMP/$NAME" "$TARGET"
+[ -e "$TMP/$NAME" ] && die "Could not move the restored copy into place at $TARGET."
+ok "Restored and verified: $TARGET"
+echo "The archived copy is still in Google Drive."

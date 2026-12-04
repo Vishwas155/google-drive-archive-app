@@ -1,0 +1,159 @@
+#!/bin/bash
+# One-time setup: rclone, Keychain secrets, Google Drive auth, self-test.
+# Safe to re-run; it never replaces existing keys.
+
+SELF="$(readlink -f "$0")"
+ROOT="$(dirname "$SELF")/.."
+. "$ROOT/lib/common.sh"
+
+trap 'printf "%sERROR:%s Setup stopped unexpectedly at line %s. Nothing was archived; re-run setup.\n" "$C_RED" "$C_OFF" "$LINENO" >&2' ERR
+
+[ "$(uname -s)" = Darwin ] || die "This tool targets macOS."
+
+# Switch an existing setup to your own Google OAuth client (rclone's shared one is being retired).
+if [ "${1:-}" = "--set-client-id" ]; then
+  ca_preflight
+  echo "Paste the OAuth client from Google Cloud Console (APIs & Services > Credentials)."
+  read -r -p "Client ID: " cid
+  read -r -s -p "Client secret: " csec; echo
+  [ -n "$cid" ] && [ -n "$csec" ] || die "Both values are required."
+  echo "A browser window will open; sign in with the same Google account and allow access."
+  rclone config update "$CA_DRIVE" client_id="$cid" client_secret="$csec" >/dev/null \
+    || die "Google authorisation failed. Re-run: cloud-archive-setup --set-client-id"
+  unset csec
+  rclone about "$CA_DRIVE:" >/dev/null || die "Cannot reach Google Drive with the new client."
+  rclone lsf "$CA_REMOTE:" >/dev/null || die "Connected, but cannot read the archive."
+  ok "Now using your own Google OAuth client; the archive is reachable."
+  exit 0
+fi
+
+info "macOS $(sw_vers -productVersion) on $(uname -m)"
+
+# --- 1. rclone -------------------------------------------------------------
+if ! command -v rclone >/dev/null 2>&1; then
+  if command -v brew >/dev/null 2>&1; then
+    info "Installing rclone with Homebrew"
+    brew install rclone
+  else
+    die "Install Homebrew (https://brew.sh) or rclone (https://rclone.org/install/) first."
+  fi
+fi
+RCLONE_VER="$(rclone version | sed -n 's/^rclone v\([0-9]*\.[0-9]*\).*/\1/p')"
+case "$RCLONE_VER" in
+  1.[0-9]|1.[0-5][0-9]|1.6[0-4]) die "rclone $RCLONE_VER is too old; need 1.65+. Run: brew upgrade rclone" ;;
+esac
+ok "rclone $RCLONE_VER"
+
+mkdir -p "$CA_HOME"; chmod 700 "$CA_HOME"
+
+# --- 2. Keychain secrets ---------------------------------------------------
+gen_secret() { openssl rand -base64 33; }
+
+if ! keychain_has "$CA_KC_CONFIG"; then
+  gen_secret | keychain_put "$CA_KC_CONFIG" "cloud-archive: rclone config password" \
+    || die "Could not write to Keychain."
+  ok "Created Keychain item $CA_KC_CONFIG"
+fi
+
+if keychain_has "$CA_KC_CRYPT_PW" && keychain_has "$CA_KC_CRYPT_SALT"; then
+  ok "Encryption keys already in Keychain"
+else
+  echo
+  echo "Encryption keys are not in Keychain yet."
+  echo "  1) First-time setup: generate new random keys"
+  echo "  2) New Mac / recovery: enter the keys you saved earlier"
+  read -r -p "Choose 1 or 2: " choice
+  case "$choice" in
+    1) gen_secret | keychain_put "$CA_KC_CRYPT_PW"   "cloud-archive: encryption password" || true
+       gen_secret | keychain_put "$CA_KC_CRYPT_SALT" "cloud-archive: encryption salt" || true ;;
+    2) read -r -s -p "Encryption password: " p; echo
+       read -r -s -p "Encryption salt: " s; echo
+       [ -n "$p" ] && [ -n "$s" ] || die "Both values are required."
+       printf '%s\n' "$p" | keychain_put "$CA_KC_CRYPT_PW"   "cloud-archive: encryption password" || true
+       printf '%s\n' "$s" | keychain_put "$CA_KC_CRYPT_SALT" "cloud-archive: encryption salt" || true
+       unset p s ;;
+    *) die "Cancelled." ;;
+  esac
+  keychain_has "$CA_KC_CRYPT_PW" && keychain_has "$CA_KC_CRYPT_SALT" || die "Could not write to Keychain."
+  ok "Encryption keys stored in Keychain"
+  NEW_KEYS=1
+fi
+
+# --- 3. Encrypted rclone config + Google Drive auth ------------------------
+if [ ! -f "$RCLONE_CONFIG" ]; then
+  rclone config encryption set >/dev/null 2>&1 || die "Could not create encrypted rclone config."
+  chmod 600 "$RCLONE_CONFIG"
+fi
+if ! rclone listremotes 2>/dev/null | grep -qx "$CA_DRIVE:"; then
+  echo
+  echo "Google Drive sign-in"
+  echo "  rclone's shared Google app is being retired; use your own OAuth client ID:"
+  echo "  https://rclone.org/drive/#making-your-own-client-id"
+  echo "  (You can also press Enter now and switch later with: cloud-archive-setup --set-client-id)"
+  read -r -p "Google OAuth client ID (Enter to use rclone's default): " cid
+  args=(scope=drive chunk_size=64M stop_on_upload_limit=true)
+  if [ -n "$cid" ]; then
+    read -r -s -p "Client secret: " csec; echo
+    args+=("client_id=$cid" "client_secret=$csec")
+  fi
+  echo "A browser window will open; sign in and allow access."
+  rclone config create "$CA_DRIVE" drive "${args[@]}" >/dev/null \
+    || die "Google Drive authorisation failed."
+  unset csec
+fi
+chmod 600 "$RCLONE_CONFIG"
+
+ca_preflight
+info "Checking Google Drive access"
+rclone about "$CA_DRIVE:" >/dev/null || die "Cannot reach Google Drive."
+rclone mkdir "$CA_DRIVE:$CA_FOLDER" || die "Could not create Drive folder $CA_FOLDER."
+ok "Google Drive connected; archive folder: My Drive/$CA_FOLDER"
+
+# Refuse to continue if existing archive data can't be decrypted with these keys.
+existing="$(rclone lsf "$CA_DRIVE:$CA_FOLDER" 2>/dev/null | head -n 20 | wc -l | tr -d ' ')"
+readable="$(rclone lsf "$CA_REMOTE:" 2>/dev/null | head -n 20 | wc -l | tr -d ' ')"
+if [ "$existing" -gt 0 ] && [ "$readable" -eq 0 ]; then
+  if [ "${NEW_KEYS:-0}" -eq 1 ]; then
+    security delete-generic-password -s "$CA_KC_CRYPT_PW" >/dev/null 2>&1 || true
+    security delete-generic-password -s "$CA_KC_CRYPT_SALT" >/dev/null 2>&1 || true
+    die "My Drive/$CA_FOLDER has data these keys cannot decrypt. Keys discarded; re-run setup and choose 2 with your saved keys."
+  fi
+  die "My Drive/$CA_FOLDER has data the keys in Keychain cannot decrypt. Delete the $CA_KC_CRYPT_PW / $CA_KC_CRYPT_SALT Keychain items and re-run setup with your saved keys (option 2)."
+fi
+
+# --- 4. Round-trip self-test -----------------------------------------------
+info "Self-test: encrypted upload, verify, download"
+T="$(mktemp -d "${TMPDIR:-/tmp}/cloud-archive-selftest.XXXXXX")"
+trap 'rm -rf "$T"' EXIT
+probe=".selftest-$$"
+head -c 1048576 /dev/urandom > "$T/$probe"
+printf '%s\n' "$probe" > "$T/list"
+mkdir "$T/back"
+rclone copyto "$T/$probe" "$CA_REMOTE:$probe" \
+  && rclone cryptcheck "$T" "$CA_REMOTE:" --files-from-raw "$T/list" --one-way 2>/dev/null \
+  && rclone copyto "$CA_REMOTE:$probe" "$T/back/$probe" \
+  && cmp -s "$T/$probe" "$T/back/$probe" \
+  || { rclone deletefile "$CA_REMOTE:$probe" 2>/dev/null || true; die "Self-test failed."; }
+rclone deletefile "$CA_REMOTE:$probe"
+ok "Self-test passed"
+
+# --- 5. Install commands ---------------------------------------------------
+BIN="${CLOUD_ARCHIVE_BIN_DIR:-$HOME/.local/bin}"
+mkdir -p "$BIN"
+for c in cloud-archive cloud-restore cloud-archive-setup; do
+  ln -sf "$(cd "$ROOT/bin" && pwd -P)/$c" "$BIN/$c"
+done
+case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN is not on your PATH; add it to ~/.zshrc." ;; esac
+ok "Installed cloud-archive, cloud-restore into $BIN"
+
+if [ "${NEW_KEYS:-0}" -eq 1 ]; then
+  cat <<EOF
+
+${C_YLW}IMPORTANT — back up your encryption keys now.${C_OFF}
+If this Mac is lost, the archive can ONLY be decrypted with these two values.
+Open "Keychain Access", search "cloud-archive", and copy the passwords of
+  • $CA_KC_CRYPT_PW
+  • $CA_KC_CRYPT_SALT
+into your password manager. (On a new Mac, run cloud-archive-setup and choose option 2.)
+EOF
+fi

@@ -1,0 +1,147 @@
+#!/bin/bash
+# cloud-archive: move a file or folder into the encrypted Google Drive archive.
+# The local copy is deleted only after the upload is verified against it.
+
+SELF="$(readlink -f "$0")"
+. "$(dirname "$SELF")/../lib/common.sh"
+
+usage() {
+  cat >&2 <<EOF
+Usage:
+  cloud-archive <file-or-folder>   Encrypt, upload, verify, then delete the local copy
+  cloud-archive --keep <path>      Same, but keep the local copy
+  cloud-archive --list             List archived items
+  cloud-archive --list-json        Full recursive listing as JSON (used by the Mac app)
+EOF
+  exit 2
+}
+
+list_archive() {
+  ca_preflight
+  local out
+  out="$(rclone lsf "$CA_REMOTE:" --format "tp" --separator "  " --dir-slash 2>&1)" \
+    || { printf '%s\n' "$out" >&2; die "Could not list the archive."; }
+  out="$(printf '%s\n' "$out" | grep -v -e "  $CA_STAGING/\$" -e '^$' || true)"
+  if [ -n "$out" ]; then printf '%s\n' "$out"; else echo "(archive is empty)"; fi
+  if ca_remote_exists "$CA_REMOTE:$CA_STAGING"; then
+    local pending
+    pending="$(rclone lsf "$CA_REMOTE:$CA_STAGING" --dir-slash 2>/dev/null || true)"
+    if [ -n "$pending" ]; then
+      echo; echo "Incomplete uploads (re-run cloud-archive on the same path to resume):"
+      printf '%s\n' "$pending" | sed -E 's/\.[0-9a-f]{8}\.partial$//; s/^/  /' | sort -u
+    fi
+  fi
+}
+
+KEEP=0
+case "${1:-}" in
+  --list|-l) [ $# -eq 1 ] || usage; list_archive; exit 0 ;;
+  --list-json)
+    [ $# -eq 1 ] || usage; ca_preflight
+    exec rclone lsjson -R --fast-list --no-mimetype "$CA_REMOTE:" ;;
+  --keep)    KEEP=1; shift ;;
+  -h|--help|'') usage ;;
+esac
+[ $# -eq 1 ] || usage
+
+# --- 1. Locate -------------------------------------------------------------
+src="$1"
+src="${src%/}"; [ -n "$src" ] || src="/"
+[ -L "$src" ] && die "$src is a symlink; pass the real path instead."
+[ -e "$src" ] || die "Not found: $src"
+[ -f "$src" ] || [ -d "$src" ] || die "Not a regular file or folder: $src"
+SRC="$(abs_path "$src")"
+ca_check_safe_path "$SRC"
+NAME="$(basename -- "$SRC")"
+PARENT="$(dirname -- "$SRC")"
+ca_validate_name "$NAME"
+IS_DIR=0; [ -d "$SRC" ] && IS_DIR=1
+
+# --- 2. In use? ------------------------------------------------------------
+info "Checking that nothing has $NAME open"
+if ca_in_use "$SRC"; then
+  die "$NAME is in use by the processes above. Close them (e.g. Burp Suite) and retry."
+fi
+
+ca_preflight
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/cloud-archive.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+trap 'echo >&2; die "Interrupted. Local copy kept; re-run to resume the upload."' INT TERM
+
+STAGE_DIR="$CA_REMOTE:$CA_STAGING"
+STAGED="$STAGE_DIR/$NAME"
+FINAL="$CA_REMOTE:$NAME"
+
+# --- 3. Name free in the archive? (also proves Drive is reachable) ----------
+info "Connecting to the archive"
+if ca_remote_exists "$FINAL"; then
+  die "'$NAME' is already in the archive. Rename the local item or restore/remove the archived one first."
+fi
+if ca_remote_exists "$STAGED"; then
+  info "Found an incomplete earlier upload of $NAME; resuming"
+fi
+
+# --- 4. Enough Drive space? ------------------------------------------------
+BYTES="$(rclone size --json --links "$SRC" 2>/dev/null | json_num bytes)"
+[ -n "$BYTES" ] || die "Could not measure $SRC."
+# crypt adds ~0.03%; keep a margin for that plus Drive bookkeeping.
+NEEDED=$(( BYTES + BYTES / 100 + 10 * 1024 * 1024 ))
+FREE="$(rclone about "$CA_DRIVE:" --json 2>/dev/null | json_num free || true)"
+if [ -z "$FREE" ]; then
+  warn "Drive did not report free space; continuing (an upload that runs out of space fails safely)."
+elif [ "$FREE" -lt "$NEEDED" ]; then
+  die "Not enough Google Drive space: need ~$(human_bytes "$NEEDED"), $(human_bytes "$FREE") free. Local copy kept."
+else
+  info "Size $(human_bytes "$BYTES"); Drive has $(human_bytes "$FREE") free"
+fi
+
+# --- 5. Upload (encrypted) into staging ----------------------------------
+LIST="$TMP/files"
+printf '%s\n' "$NAME" > "$LIST"
+
+verify() {   # verify <remote-parent>: re-encrypt local data and compare with Drive's checksums
+  if [ "$IS_DIR" -eq 1 ]; then
+    case "$1" in *:) set -- "$1$NAME" ;; *) set -- "$1/$NAME" ;; esac
+    rclone cryptcheck "$SRC" "$1" --links
+  else
+    rclone cryptcheck "$PARENT" "$1" --files-from-raw "$LIST" --one-way
+  fi
+}
+
+info "Uploading $NAME (encrypted)"
+if [ "$IS_DIR" -eq 1 ]; then
+  # sync (not copy) so a resumed staging copy can't keep stale extra files
+  rclone sync "$SRC" "$STAGED" --links --create-empty-src-dirs $(ca_progress_flag) \
+    || die "Upload failed. Local copy kept; re-run to resume."
+else
+  rclone copyto "$SRC" "$STAGED" $(ca_progress_flag) \
+    || die "Upload failed. Local copy kept; re-run to resume."
+fi
+
+# --- 6. Verify, publish, verify again -------------------------------------
+info "Verifying upload against local copy"
+verify "$STAGE_DIR" || die "Verification FAILED. Local copy kept; the unverified upload stays in staging."
+
+ca_remote_exists "$FINAL" && die "'$NAME' appeared in the archive during upload. Local copy kept."
+rclone moveto "$STAGED" "$FINAL" || die "Could not move upload out of staging. Local copy kept."
+
+info "Re-verifying archived copy"
+verify "$CA_REMOTE:" || die "Verification of archived copy FAILED. Local copy kept."
+ok "Archived and verified: $NAME ($(human_bytes "$BYTES"))"
+
+# --- 7. Delete local copy -------------------------------------------------
+if [ "$KEEP" -eq 1 ]; then
+  ok "Local copy kept (--keep): $SRC"
+  exit 0
+fi
+trap '' INT TERM   # don't leave a half-deleted folder because of a stray Ctrl-C
+if ca_in_use "$SRC"; then
+  warn "$NAME was opened during the upload; NOT deleting it. The verified archive is in place."
+  exit 1
+fi
+info "Deleting local copy"
+if [ "$IS_DIR" -eq 1 ]; then rm -rf -- "$SRC"; else rm -f -- "$SRC"; fi
+[ -e "$SRC" ] && die "Archive is safe, but could not fully delete $SRC."
+ok "Deleted local copy; freed ~$(human_bytes "$BYTES")"
+echo "Restore with: cloud-restore $(printf '%q' "$NAME")"
